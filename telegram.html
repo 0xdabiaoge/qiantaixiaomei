@@ -12,7 +12,7 @@ button:disabled{opacity:.5}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:white;padding:16px}
 </style>
 <h2>前台小妹 · Telegram 接入</h2>
-仅在自己的电脑上打开下载的文件。请求直接发送到 api.telegram.org。关闭页面后请妥善保管密钥。
+仅在自己的电脑上打开下载的文件。绑定时自动生成请求密钥。请求直接发送到 api.telegram.org。请勿向他人提供机器人令牌。
 <label>BOT_TOKEN<input type=password autocomplete=off id=token></label>
 <button id=info>查看机器人与 Webhook</button>
 <button id=ids>读取最近消息 ID</button>
@@ -20,8 +20,6 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:white;padding:16px}
 <label>ADMIN_GROUP_ID<input id=group></label>
 <button id=check>检查群权限</button>
 <label>Worker 根地址（https://开头）<input id=host></label>
-<label>WEBHOOK_SECRET<input id=secret type=password autocomplete=off></label>
-<button id=generate>生成并复制新密钥</button>
 <button id=bind>绑定或更新 Webhook</button>
 <button id=stop>暂停当前地址</button> <button id=legacy>解除旧绑定</button>
 <pre id=out>请先查看机器人身份。</pre>
@@ -66,6 +64,11 @@ async function permissions(){
   show(label+' 权限通过')
   return {label,hook}
 }
+async function webhookSecret(token) {
+  const bytes=new TextEncoder().encode('qiantaixiaomei:webhook:v1:'+token)
+  const hash=await crypto.subtle.digest('SHA-256',bytes)
+  return Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('')
+}
 const actions={
  info:status,
  check:permissions,
@@ -76,20 +79,12 @@ const actions={
   show(updates.flatMap(({message:m})=>m && ['/start','/id','/id@'+bot.username].includes(m.text)?
     [m.chat.type+' '+(m.chat.title||m.from.first_name)+' · 群或私聊 ID '+m.chat.id+' · 发送者 '+m.from.id]:[]).join('\n')||'请私聊发送 /start，并在群中发送 /id 后重试')
  },
- async generate(){
-  if(val('secret')&&!confirm('确定重新生成？请同步更新 Worker 密钥。')) return
-  el('secret').value=Array.from(crypto.getRandomValues(new Uint8Array(32)),n=>n.toString(16).padStart(2,'0')).join('')
-  show('已生成，请点击密钥框全选复制。')
-  await navigator.clipboard.writeText(val('secret'))
-  show('已复制，请保存并填入 Worker 的 WEBHOOK_SECRET。')
- },
  async bind(){
   const url=target()
-  const secret_token=val('secret')
-  if(!/^[\w-]{32,256}$/.test(secret_token)) throw Error('请检查 WEBHOOK_SECRET')
+  const secret_token=await webhookSecret(val('token'))
   const {label,hook}=await permissions()
   if(hook.url && hook.url!==url) throw Error('已有其他地址，请先确认旧服务已停用并解除绑定')
-  if(!confirm(label+'\n确认已部署并配置相同密钥？将保留积压更新并绑定 '+url)) return
+  if(!confirm(label+'\n确认已部署并填写相同的机器人令牌？将保留积压更新并绑定 '+url)) return
   await api('setWebhook',{url,secret_token,max_connections:1,allowed_updates:JSON.stringify(['message','edited_message','callback_query']),drop_pending_updates:false})
   await status()
  },
@@ -121,4 +116,3 @@ for(const [id,action] of Object.entries(actions)){
  }
 }
 </script></html>
-
