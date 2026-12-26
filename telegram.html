@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src https://api.telegram.org; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>前台小妹 · Telegram 接入</title>
+<style>
+body{max-width:640px;margin:5vh auto;padding:16px;font:16px/1.6 system-ui;color:#17324a;background:#f4f7fa}
+input,button{padding:10px;border-radius:7px;border:1px solid #abc;font:inherit;margin:5px 0}
+input{display:block;width:100%;box-sizing:border-box}
+button{background:#155caf;color:white;cursor:pointer}
+button:disabled{opacity:.5}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:white;padding:16px}
+</style>
+<h2>前台小妹 · Telegram 接入</h2>
+仅在自己的电脑上打开下载的文件。请求直接发送到 api.telegram.org。关闭页面后请妥善保管密钥。
+<label>BOT_TOKEN<input type=password autocomplete=off id=token></label>
+<button id=info>查看机器人与 Webhook</button>
+<button id=ids>读取最近消息 ID</button>
+<label>ADMIN_ID<input id=admin inputmode=numeric></label>
+<label>ADMIN_GROUP_ID<input id=group></label>
+<button id=check>检查群权限</button>
+<label>Worker 根地址（https://开头）<input id=host></label>
+<label>WEBHOOK_SECRET<input id=secret type=password autocomplete=off></label>
+<button id=generate>生成并复制新密钥</button>
+<button id=bind>绑定或更新 Webhook</button>
+<button id=stop>暂停当前地址</button> <button id=legacy>解除旧绑定</button>
+<pre id=out>请先查看机器人身份。</pre>
+<script>
+const el=id=>document.getElementById(id)
+const val=id=>el(id).value.trim()
+const show=text=>el('out').textContent=text
+async function api(method,body={}) {
+  const token=val('token')
+  if(!/^\d+:[\w-]+$/.test(token)) throw Error('请检查 BOT_TOKEN')
+  const res=await fetch('https://api.telegram.org/bot'+token+'/'+method,{
+    method:'POST',body:new URLSearchParams(body),redirect:'error',cache:'no-store',credentials:'omit'
+  })
+  const data=await res.json()
+  if(!data.ok) throw Error(method+' '+data.error_code+'，请检查令牌、群权限或 Webhook 状态')
+  return data.result
+}
+function target(){
+  const url=new URL(val('host'))
+  if(url.protocol!=='https:' || !url.hostname.endsWith('.workers.dev') || url.pathname!=='/' || url.search || url.hash || url.username || url.password || url.port) throw Error('请填写生产 workers.dev 根地址')
+  return url.origin+'/telegram'
+}
+async function status(){
+  const bot=await api('getMe')
+  const hook=await api('getWebhookInfo')
+  const address=hook.url ? new URL(hook.url).hostname : '未绑定'
+  show('@'+bot.username+' · '+bot.id+'\n当前主机 '+address+'\n积压 '+hook.pending_update_count+
+    '\n最近错误 '+(hook.last_error_message||'无')+
+    (val('host')?'\n目标地址匹配 '+(hook.url===target()?'是':'否'):''))
+  return {bot,hook}
+}
+async function permissions(){
+  const {bot,hook}=await status()
+  const chat_id=val('group')
+  if(!/^-100\d+$/.test(chat_id)||!/^\d+$/.test(val('admin'))) throw Error('请核对两个数字 ID')
+  const group=await api('getChat',{chat_id})
+  const member=user_id=>api('getChatMember',{chat_id,user_id})
+  const self=await member(bot.id)
+  const owner=await member(val('admin'))
+  if(!group.is_forum || !self.can_manage_topics || !['administrator','creator'].includes(owner.status)) throw Error('请开启话题、授予机器人话题管理权限并确认个人账号是管理员')
+  const label='@'+bot.username+' → '+group.title+' ('+chat_id+') · 管理员 '+val('admin')
+  show(label+' 权限通过')
+  return {label,hook}
+}
+const actions={
+ info:status,
+ check:permissions,
+ async ids(){
+  const {hook,bot}=await status()
+  if(hook.url) throw Error('已绑定 Webhook，不能读取积压消息')
+  const updates=await api('getUpdates',{limit:100,timeout:0})
+  show(updates.flatMap(({message:m})=>m && ['/start','/id','/id@'+bot.username].includes(m.text)?
+    [m.chat.type+' '+(m.chat.title||m.from.first_name)+' · 群或私聊 ID '+m.chat.id+' · 发送者 '+m.from.id]:[]).join('\n')||'请私聊发送 /start，并在群中发送 /id 后重试')
+ },
+ async generate(){
+  if(val('secret')&&!confirm('确定重新生成？请同步更新 Worker 密钥。')) return
+  el('secret').value=Array.from(crypto.getRandomValues(new Uint8Array(32)),n=>n.toString(16).padStart(2,'0')).join('')
+  show('已生成，请点击密钥框全选复制。')
+  await navigator.clipboard.writeText(val('secret'))
+  show('已复制，请保存并填入 Worker 的 WEBHOOK_SECRET。')
+ },
+ async bind(){
+  const url=target()
+  const secret_token=val('secret')
+  if(!/^[\w-]{32,256}$/.test(secret_token)) throw Error('请检查 WEBHOOK_SECRET')
+  const {label,hook}=await permissions()
+  if(hook.url && hook.url!==url) throw Error('已有其他地址，请先确认旧服务已停用并解除绑定')
+  if(!confirm(label+'\n确认已部署并配置相同密钥？将保留积压更新并绑定 '+url)) return
+  await api('setWebhook',{url,secret_token,max_connections:1,allowed_updates:JSON.stringify(['message','edited_message','callback_query']),drop_pending_updates:false})
+  await status()
+ },
+ async legacy(){
+  const {hook,bot}=await status()
+  if(!hook.url) throw Error('当前未绑定')
+  const hostname=new URL(hook.url).hostname
+  if(prompt('即将解除 @'+bot.username+' 的旧绑定并停止推送。确认已停用旧服务后，请手动输入完整主机名 '+hostname)!==hostname) return
+  if(!confirm('再次确认解除 @'+bot.username+' 在 '+hostname+' 的绑定？保留待投递消息。')) return
+  await api('deleteWebhook',{drop_pending_updates:false})
+  await status()
+ },
+ async stop(){
+  const {hook,bot}=await status()
+  if(hook.url!==target()) throw Error('仅能暂停与填写地址一致的 Webhook')
+  if(confirm('暂停 @'+bot.username+' 的消息推送并保留积压？')) {
+    await api('deleteWebhook',{drop_pending_updates:false})
+    await status()
+  }
+ }
+}
+for(const [id,action] of Object.entries(actions)){
+ el(id).onclick=async()=>{
+   const controls=document.querySelectorAll('button,input')
+   controls.forEach(c=>c.disabled=true)
+   try {await action()}
+   catch(e){show(e instanceof TypeError?'请检查网络、浏览器剪贴板权限或网址':e.message)}
+   finally{controls.forEach(c=>c.disabled=false)}
+ }
+}
+</script></html>
+
