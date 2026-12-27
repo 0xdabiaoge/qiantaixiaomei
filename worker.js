@@ -1,3 +1,4 @@
+import {inbox,capacity} from './inbox.js'
 import {initialize} from './schema.js'
 import {quiz} from './quiz.js'
 
@@ -38,63 +39,21 @@ export default {
       method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(params)
     })
     const data = await res.json()
-    if(!data.ok) throw Error(method+' '+data.error_code)
+    if(!data.ok) {
+      const error=Error(method+' '+data.error_code)
+      error.code=data.error_code
+      error.missingTopic=!!params.message_thread_id && data.error_code===400 &&
+        /message thread not found|topic_deleted/i.test(data.description||'')
+      throw error
+    }
     return data.result
   }
   const send = (chat_id,text,rows=[])=>api('sendMessage',{chat_id,text,
     ...(rows.length?{reply_markup:{inline_keyboard:rows}}:{}),link_preview_options:{is_disabled:true}})
   const button = (text,callback_data)=>({text,callback_data})
-  async function review(id) {
-    await sql('UPDATE users SET review=1,nonce=NULL,expires=0 WHERE id=? AND blocked=0',id).run()
-    await send(id,'已加入人工审核，请等待处理。')
-  }
-  async function deliver(id) {
-    const u = await sql(`UPDATE users SET lease=? WHERE id=? AND pending IS NOT NULL
-      AND blocked=0 AND verified=1 AND review=0 AND lease<? RETURNING *`,now+60,id,now).first()
-    if(!u) return
-    let topic=u.topic
-    try {
-      if(!topic) {
-        const created=await api('createForumTopic',{chat_id:group,name:'访客 · '+id})
-        topic=created.message_thread_id
-        await sql('UPDATE users SET topic=? WHERE id=?',topic,id).run()
-        await api('sendMessage',{chat_id:group,message_thread_id:topic,text:'用户 '+id,
-          reply_markup:{inline_keyboard:[[button('封禁','block:'+id),button('解封','unblock:'+id)]]}})
-      }
-      const latest=await get(id)
-      if(latest.blocked || latest.review || latest.pending!==u.pending) return
-      if(u.original) {
-        await api('sendMessage',{chat_id:group,message_thread_id:topic,text:u.original,link_preview_options:{is_disabled:true}})
-      } else {
-        await api('copyMessage',{chat_id:group,message_thread_id:topic,from_chat_id:id,message_id:u.pending,caption:u.caption||''})
-      }
-      await env.DB.batch([
-        sql('INSERT OR IGNORE INTO delivered VALUES(?,?,?)',id,u.pending,now),
-        sql('UPDATE users SET pending=NULL,original=NULL,caption=NULL,sample=NULL WHERE id=? AND pending=?',id,u.pending)
-      ])
-    } catch(error) {
-      await sql('UPDATE users SET review=1 WHERE id=? AND pending IS NOT NULL',id).run()
-      await send(id,'转交失败，已转人工处理。')
-      console.error(error.message)
-    } finally {
-      await sql('UPDATE users SET lease=0 WHERE id=?',id).run()
-    }
-  }
-
+  const {store,review,deliver,queue,moderate}=inbox({db:env.DB,sql,get,api,send,button,now,group,admin})
   const {start,answer}=quiz({sql,api,send,deliver,now})
 
-  async function queue() {
-    const {results}=await sql(`SELECT min(id) id,count(*) n FROM users WHERE review=1
-      GROUP BY coalesce(fingerprint,id) ORDER BY min(seen) LIMIT 6`).all()
-    if(!results.length) return send(admin,'暂无待审申请')
-    for(const row of results) {
-      const u=await get(row.id)
-      await send(admin,'申请 '+u.id+' · 同类 '+row.n+' 人\n'+(u.sample||'申请人工验证'),[
-        [button('放行','allow:'+u.id),button('封禁','block:'+u.id),button('忽略','skip:'+u.id)],
-        ...(row.n>1?[[button('下一位','next:'+u.id)]]:[])
-      ])
-    }
-  }
   async function callback(q) {
     const id=q.from.id
     const chat=q.message?.chat.id
@@ -111,31 +70,13 @@ export default {
       return
     }
     if(id!==admin || ![admin,group].includes(chat)) return
-    const [action,value]=q.data.split(':')
+    const [action,value,revision]=q.data.split(':')
     const uid=Number(value)
-    const u=await get(uid)
-    if(!u) return
-    if(action==='block') {
-      await sql('UPDATE users SET blocked=1,verified=0,trusted=0,nonce=NULL,pending=NULL,original=NULL,caption=NULL,sample=NULL,review=0 WHERE id=?',uid).run()
-    } else if(action==='unblock') {
-      await sql('UPDATE users SET blocked=0 WHERE id=?',uid).run()
-    } else if(chat===admin && u.review) {
-      if(action==='next') {
-        await sql('UPDATE users SET seen=? WHERE id=?',now,uid).run()
-        const other=await sql('SELECT id FROM users WHERE fingerprint=? AND review=1 AND id<>? ORDER BY seen LIMIT 1',u.fingerprint,uid).first()
-        if(other) {
-          const item=await get(other.id)
-          return send(admin,other.id+'\n'+item.sample,[[button('放行','allow:'+item.id),button('封禁','block:'+item.id)]])
-        }
-      } else if(action==='allow') {
-        await sql('UPDATE users SET verified=1,review=0,nonce=NULL,cooldown=0,fails=0 WHERE id=? AND blocked=0',uid).run()
-        if(u.pending) await deliver(uid)
-        else await send(uid,'已放行，请发送咨询。')
-      } else if(action==='skip') {
-        await sql('UPDATE users SET review=0,pending=NULL,original=NULL,caption=NULL,sample=NULL WHERE id=?',uid).run()
-      }
-    } else return
-    await send(admin,'已处理 '+uid+' · '+action)
+    if(!Number.isSafeInteger(uid) || uid<1) return
+    if(chat===admin && action==='page') return queue(uid)
+    if(chat===group && !['block','unblock'].includes(action)) return
+    if(chat===admin && !revision && action!=='unblock') return send(admin,'请发送 /review 获取新版审核卡片。')
+    return moderate(action,uid,revision)
   }
   async function handle(update) {
     if(update.callback_query) return callback(update.callback_query)
@@ -148,10 +89,10 @@ export default {
       if(!u) return
       try {
         await api('copyMessage',{chat_id:u.id,from_chat_id:group,message_id:mid})
-        await sql('UPDATE users SET trusted=1 WHERE id=?',u.id).run()
       } catch {
-        await api('sendMessage',{chat_id:group,message_thread_id:m.message_thread_id,text:'回复失败，请检查用户状态或消息类型。'})
+        return api('sendMessage',{chat_id:group,message_thread_id:m.message_thread_id,text:'回复失败，请检查用户状态或消息类型。'})
       }
+      await sql('UPDATE users SET trusted=1 WHERE id=?',u.id).run()
       return
     }
     if(m.chat.type!=='private'||m.chat.id!==id) return
@@ -159,32 +100,46 @@ export default {
     const u=await sql(`INSERT INTO users(id,window,hits) VALUES(?,?,1)
       ON CONFLICT(id) DO UPDATE SET hits=CASE WHEN window<=? THEN 1 ELSE hits+1 END,
       window=CASE WHEN window<=? THEN ? ELSE window END RETURNING *`,id,now,now-15,now-15,now).first()
-    if(u.blocked || u.hits>12) return
-    if(u.hits===12) return send(id,'发送过快，请稍后重试。')
+    if(u.blocked) return
     const info=classify(m)
     if(update.edited_message) {
-      if(u.pending===mid) {
-        await sql('UPDATE users SET pending=NULL,original=NULL,caption=NULL,sample=NULL WHERE id=? AND pending=?',id,mid).run()
-        return send(id,'待转交内容已修改，请重新发送。')
+      const edited=await store(m,info,true)
+      if(edited) {
+        if(edited.review) return review(id,'已更新暂存内容，等待人工审核。')
+        if(edited.verified) return deliver(id)
+        return send(id,'已更新暂存内容，请继续验证。')
       }
-      if(!u.verified || u.review || !u.topic || info.risky || !await sql('SELECT uid FROM delivered WHERE uid=? AND mid=?',id,mid).first()) return
-      return api('sendMessage',{chat_id:group,message_thread_id:u.topic,text:'用户修改了消息 #'+mid+'\n'+info.sample,link_preview_options:{is_disabled:true}})
+      if(!u.verified || u.review || !u.topic || info.risky ||
+        !await sql('SELECT uid FROM delivered WHERE uid=? AND mid=?',id,mid).first()) return
+      const content=m.text||m.caption||info.sample
+      try {
+        return await api('sendMessage',{chat_id:group,message_thread_id:u.topic,
+          text:('用户修改了消息 #'+mid+'\n'+content).slice(0,4096),link_preview_options:{is_disabled:true}})
+      } catch(error) {
+        if(!error.missingTopic) throw error
+        await sql('UPDATE users SET topic=NULL WHERE id=? AND topic=?',id,u.topic).run()
+        return send(id,'原客服话题已删除，修改内容未转交，请重新发送。')
+      }
     }
-    if(u.review) return u.hits===1 ? send(id,'已在人工审核中。') : undefined
-    if(u.lease>=now) return send(id,'上一条正在转交，请稍后重发。')
-    if(!u.verified && u.pending && m.text!=='/start' && u.pending!==mid) return send(id,'仅暂存了第一条咨询。请先完成上方验证，再补发后续内容。')
-    if(m.text!=='/start' && !u.pending) {
-      await sql('UPDATE users SET pending=?,original=?,caption=?,sample=?,fingerprint=?,seen=?,review=? WHERE id=? AND pending IS NULL',
-        mid,m.text||null,m.caption||null,info.sample,info.fingerprint,now,Number(info.risky),id).run()
-      if(info.fingerprint && !u.trusted && await sql('SELECT id FROM users WHERE fingerprint=? AND seen>? AND id<>? AND trusted=0',info.fingerprint,now-600,id).first())
-        await sql('UPDATE users SET review=1 WHERE id=?',id).run()
+    if(u.hits>12) return
+    if(u.hits===12) return send(id,'发送过快，本条未保存。接下来 15 秒内的消息也不会保存，请稍后重发。')
+    if(m.text==='/start') {
+      if(u.review) return send(id,'已在人工审核中，补充内容可直接发送。')
+      if(u.verified) return u.pending?deliver(id):send(id,'请直接发送咨询内容。')
+    } else {
+      const fresh=await store(m,info,false)
+      if(!fresh) {
+        const duplicate=await sql('SELECT mid FROM inbox WHERE uid=? AND mid=? UNION ALL SELECT mid FROM delivered WHERE uid=? AND mid=?',id,mid,id,mid).first()
+        if(duplicate) return
+        return send(id,'暂存已满（最多 '+capacity+' 条），本条未保存，请稍后重发。')
+      }
+      if(fresh.review) {
+        const count=await sql('SELECT count(*) n FROM inbox WHERE uid=?',id).first()
+        return review(id,'已暂存 '+count.n+' 条，等待人工审核。通过后按顺序转交。')
+      }
+      if(fresh.verified) return deliver(id)
+      if(u.pending && fresh.nonce && fresh.expires>now) return send(id,'已追加暂存，请继续完成上方验证。')
     }
-    if(u.verified) {
-      if(m.text==='/start') return send(id,'请直接发送咨询内容。')
-      if((await get(id)).review) return review(id)
-      return deliver(id)
-    }
-    if((await get(id)).review) return review(id)
     if(u.cooldown>now) return send(id,'验证暂时冷却中，请稍后重试。',[[button('申请人工接入','help')]])
     await start(await get(id))
   }
@@ -198,13 +153,15 @@ export default {
     if((await sql('INSERT OR IGNORE INTO updates VALUES(?,?)',update.update_id,now).run()).meta.changes) {
       try { await handle(update) }
       catch(error) {
+        // Retrying notifications to a user who blocked the bot stalls the webhook.
+        if(error.code===403) return reply('ok')
         await sql('DELETE FROM updates WHERE id=?',update.update_id).run()
         throw error
       }
     }
     return reply('ok')
   } catch(error) {
-    console.error(error.name)
+    console.error(error.code||error.name)
     return reply('服务暂时不可用，请稍后重试',503)
   }
  },
@@ -214,7 +171,8 @@ export default {
    await env.DB.batch([
     env.DB.prepare('DELETE FROM updates WHERE ts<?').bind(now-172800),
     env.DB.prepare('DELETE FROM delivered WHERE ts<?').bind(now-2592000),
-    env.DB.prepare('UPDATE users SET pending=NULL,original=NULL,caption=NULL,sample=NULL,review=0,fingerprint=NULL WHERE seen<? AND (pending IS NOT NULL OR fingerprint IS NOT NULL)').bind(now-604800)
+    env.DB.prepare('DELETE FROM inbox WHERE uid IN (SELECT id FROM users WHERE seen<? AND lease<?)').bind(now-604800,now),
+    env.DB.prepare('UPDATE users SET pending=NULL,original=NULL,caption=NULL,sample=NULL,review=0,fingerprint=NULL WHERE seen<? AND lease<? AND (review=1 OR pending IS NOT NULL OR fingerprint IS NOT NULL)').bind(now-604800,now)
    ])
  }
 }

@@ -62,10 +62,10 @@ export function quiz({sql,api,send,deliver,now}) {
     if(!done) return
     try {
       await api('editMessageText',{chat_id:id,message_id:messageId,
-        text:done.pending?'验证通过，正在转交首条咨询。':'验证通过，请发送咨询内容。',
+        text:done.pending?'验证通过，正在依次转交暂存内容。':'验证通过，请发送咨询内容。',
         reply_markup:{inline_keyboard:[]}})
     } catch {
-      await send(id,'验证通过。')
+      await send(id,'验证通过。').catch(()=>{})
     }
     if(done.pending) await deliver(id)
   }

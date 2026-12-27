@@ -27,7 +27,7 @@ export function render(task,pending) {
     text:icons[i][0],callback_data:'quiz:'+task.key+':'+task.step+':'+i
   }))
   return {
-    text:prompt+'\n本题有效期 2 分钟。'+(pending?'已暂存第一条咨询，验证后自动检查。':''),
+    text:prompt+'\n本题有效期 2 分钟。'+(pending?'已暂存咨询，验证后按顺序检查并转交。':''),
     reply_markup:{inline_keyboard:[
       buttons.slice(0,3),buttons.slice(3),
       [{text:'换一题',callback_data:'quiz:'+task.key+':'+task.step+':new'},
