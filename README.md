@@ -1,131 +1,234 @@
 # 前台小妹 · Telegram 双向客服机器人
 
-用户在 Telegram 私聊里按顺序点两个图标，通过后首条咨询自动转到客服群的独立话题。管理员在话题里直接回复，机器人把回复发回用户。可疑咨询由管理员私聊发送 `/review` 处理。
+访客在 Telegram 私聊中依次点两个随机图标。验证通过后，机器人把咨询转到客服群里的独立话题。主管理员在话题里回复，访客就能收到私聊。需要人工判断的咨询先进入管理员的 `/review` 列表。
 
-**新部署只填 3 个值：机器人令牌、个人 ID、客服群 ID。** 在 Cloudflare 网页连接 GitHub 后，云端部署工具自动创建 D1 数据库，机器人自动建表。无需手动执行 SQL、配置验证域名或安装本地开发工具。
+**从零部署，沿用原来的 Telegram 机器人。** 只需在 Worker 填 3 个运行时密钥。D1 支持自动建库和建表，无需执行 SQL、购买域名或配置外部验证服务。全程用网页和 Telegram 操作：电脑上要下载一个 [接入网页](./telegram.html)，用浏览器打开即可，无需命令行。
 
-[① 准备机器人](#tg) · [② 连接 GitHub](#git) · [③ 填三项配置](#env) · [④ 绑定 Webhook](#hook) · [⑤ 测试](#test) · [排错](#faq)
+[① 导入 GitHub](#git) → [② 确认 D1](#db) → [③ 准备机器人与两个 ID](#tg) → [④ 配置密钥](#env) → [⑤ 绑定 Webhook](#hook) → [⑥ 验收](#test)　·　[按现象排错](#faq)　·　[已有版本升级](#upgrade)
 
-```mermaid
-flowchart LR
- A[原 TG 机器人] --> B[网页查两个 ID]
- B --> C[Cloudflare 导入 GitHub]
- C --> D[自动绑定 D1]
- D --> E[填入三项密钥并部署]
- E --> F[网页确认 Webhook]
- F --> G[普通账号私聊测试]
-```
-
-> **如果你已部署过上一版**，先在 Worker → Bindings 记下旧 DB 对应的 Database ID。在自己的 GitHub 副本中保留原 `[[d1_databases]]` 下的 `database_id`，以便继续使用同一数据库。旧表和已验证用户可以沿用。更新生产版本后，使用新版接入网页重新绑定一次，哪怕地址相同也要更新请求密钥。旧验证按钮请通过 `/start` 换新。确认新消息正常后，可以删除旧的 SITE_KEY、TURNSTILE_SECRET 和 WEBHOOK_SECRET。新装直接从第 1 步开始。
-
-<a id="tg"></a>
-## 1. 准备原 TG 机器人和客服群
-
-### 1.1 拿到令牌，开启群话题
-
-1. 打开 Telegram 官方 [@BotFather](https://t.me/BotFather)，发送 `/mybots`，点原机器人 → **API Token**，复制令牌。保留原来的 @用户名。
-2. 建议建专用客服超级群，进入群设置 → 管理群组或编辑 → 开启 **话题（Topics）**。把机器人加为管理员，打开 **管理话题** 并允许发送消息。你自己的账号也要是群主或管理员，回复时关闭匿名身份。群内成员可以查看咨询内容。
-3. 电脑浏览器打开 [telegram.html 文件页](./telegram.html)，点右上角 **Download raw file（下载原始文件）**。双击下载的 `telegram.html`，在浏览器里打开。地址栏应以 `file://` 开头。GitHub 的代码预览页只显示源码。整个过程无需命令行。
-4. 在本地网页填入 **BOT_TOKEN**，点 **查看机器人与 Webhook**，确认显示的 @用户名。页面直接请求 Telegram 官方接口，令牌仅填在自己的本地页面和 Cloudflare 的 Secret 里。保持这个标签页打开，稍后还要回来绑定。
-
-### 1.2 获取个人 ID 和超级群 ID
+> **先让 Worker 部署成功，再动旧 Webhook。** 已知两个数字 ID 时，等到第 5 步确认新服务准备好再切换。需要读取 ID 时，先看 [第 3 步的情况对照表](#tg)。删除旧 Cloudflare 项目后，Telegram 仍可能保留旧地址。
 
 ```mermaid
 flowchart TD
- A[查看机器人与 Webhook] --> B{当前主机}
- B -->|未绑定| C[管理员私聊发送 /start]
- B -->|仍指向已删除的旧服务| D[解除旧绑定并核对旧主机名]
- D --> C
- C --> E[在客服群发送 /id@机器人用户名]
- E --> F[点读取最近消息 ID]
- F --> G[填入两个 ID 并检查群权限]
+ A["Cloudflare 从 GitHub 部署 Worker"] --> B["核对生产网址和 D1 绑定 DB"]
+ B --> C{"两个数字 ID 都知道吗？"}
+ C -->|知道| D["保留原绑定，先检查群权限"]
+ C -->|缺少| E["核对积压和旧服务，按需解绑查 ID"]
+ D --> F["配置 3 个运行时密钥并部署"]
+ E --> F
+ F --> G["核对原机器人，绑定新 Webhook"]
+ G --> H["普通账号发咨询，管理员在话题内回复"]
 ```
 
-- **如果显示旧主机**，删除旧 Cloudflare 项目并不会自动清除 Telegram 的绑定。确认旧服务已停用，点击 **解除旧绑定**，按提示手动输入旧主机名并二次确认。需要保留现有线上服务且已知两个 ID 时，可把解绑推迟到第 4 步。暂停期间停止接待，工具会保留待投递消息。
-- **如果显示未绑定**，管理员先私聊机器人发 `/start`，再到群里发送 `/id@你的机器人用户名`，例如 `/id@mydeskbot`。点 **读取最近消息 ID**。尚未接入时，聊天里没有回复属正常现象。若有旧程序在轮询，先停掉它。
-
-| 网页显示示例 | 填入哪个框 |
-|---|---|
-| private 小明 · 群或私聊 ID 123456789 · 发送者 123456789 | `ADMIN_ID` 填本人数字 ID **123456789** |
-| supergroup 客服群 · 群或私聊 ID -1001234567890 · 发送者 123456789 | `ADMIN_GROUP_ID` 填 **-1001234567890**，保留负号 |
-
-点 **检查群权限**，确认机器人、群名、管理员 ID 都正确。工具最多读取前 100 条积压消息。若找不到群 ID，可复制私有超级群里的消息链接，如 `https://t.me/c/1234567890/42/88`，使用 `c/` 后第一段数字，前面加上 `-100`。注意区分话题编号和群 ID。
+开始前准备好：能管理目标仓库的 GitHub 账号、有 Workers 和 D1 权限的 Cloudflare 账号、能管理原机器人的 Telegram 账号、一个客服群，另找一个普通账号做最后的访客测试。以下图片含操作示意图和接入网页截图，控制台按钮可能因语言和界面版本而异。
 
 <a id="git"></a>
-## 2. Cloudflare 网页连接 GitHub，自动创建 D1
+## 1. 在 Cloudflare 导入 GitHub 仓库
 
-1. 登录 [Cloudflare 控制台](https://dash.cloudflare.com/)，选定账号 → **Workers & Pages → Create application（创建应用）→ Import a repository / Connect to GitHub**。选择 **Worker**，项目使用 Worker 的消息接口和定时任务。
-2. 第一次连接时，按提示安装 Cloudflare GitHub App，选择 **Only select repositories**，授权 `0xdabiaoge/qiantaixiaomei`。如果用自己的 GitHub 账号部署他人的仓库，先在 GitHub 点 **Fork**，再选自己的副本。
-3. 按下表检查后点击 **Deploy**。首次使用 Workers 时，按提示注册账号的 workers.dev 子域。
+### 1.1 选对仓库和应用类型
 
-| 部署页面 | 怎么填 |
+1. 确认 GitHub 上能打开 [wrangler.toml](./wrangler.toml)、[worker.js](./worker.js) 和 [telegram.html](./telegram.html)。如果仓库归你管理，可以直接导入。用自己的账号部署他人的公开项目时，先点 **Fork → Create fork**，后面选择自己的副本。
+2. 登录 [Cloudflare 控制台](https://dash.cloudflare.com/)，选定要使用的账号。进入 **Workers & Pages → Create application（创建应用）→ GitHub**。如果页面显示 **Import a repository** 或 **Connect to GitHub**，进入其中的 **Workers** 流程。看到要求填静态网站输出目录的 Pages 页面时，退回重选。
+3. 按提示授权 Cloudflare GitHub App。选择 **Only select repositories**，勾选 `0xdabiaoge/qiantaixiaomei` 或你的副本，保存后回到 Cloudflare 选中仓库。如果仓库属于组织，可能需要组织管理员批准安装。
+4. 首次使用 Workers 时，按提示注册账号的 `workers.dev` 子域。这个子域由 Cloudflare 提供，稍后会出现在正式网址中。
+
+> 直接连接原仓库后，推送到生产分支的提交可能触发 Cloudflare 自动部署，文档改动也可能触发。希望自己决定何时更新的用户可以导入自己的 Fork，等需要升级时再同步。
+
+### 1.2 按表核对，再点 Save and Deploy
+
+| 部署表单 | 本项目的填写方式 |
 |---|---|
-| Worker name | `qiantaixiaomei`，和 [wrangler.toml](./wrangler.toml) 中的 name 一致 |
-| Production branch | `main` |
-| Root directory | 默认仓库根目录 |
-| Build command | 留空 |
-| Deploy command | 保留页面默认的 `npx wrangler deploy`，由 Cloudflare 云端执行 |
-| Build variables | 留空，下一步进入 Worker 的运行时设置 |
+| Worker name / 项目名称 | **`qiantaixiaomei`**，与 [wrangler.toml](./wrangler.toml) 的 `name` 完全一致 |
+| Production branch / 生产分支 | `main` |
+| Root directory / 根目录 | 保留默认仓库根目录，打开这一层应直接看到 `worker.js` |
+| Build command / 构建命令 | 留空，项目直接运行 JavaScript |
+| Deploy command / 部署命令 | 保留默认 `npx wrangler deploy`。由 Cloudflare 在云端执行，你只需在网页点部署 |
+| Build variables and secrets / 构建变量 | **留空**。机器人令牌和两个 ID 在第 4 步填到运行时 |
+| Build API token / 构建令牌 | 正常使用平台生成的部署令牌。这里不要粘贴 Telegram 的令牌 |
 
-### 怎样确认 D1 已经接好？
+等生产部署显示成功。进入 **Workers & Pages → qiantaixiaomei → Settings → Domains & Routes**，找到已启用的生产 `workers.dev` 地址并复制保存。示例：
+
+```text
+https://qiantaixiaomei.example.workers.dev
+```
+
+请使用你控制台里的实际地址。后面接入工具只接受 HTTPS 的 `workers.dev` 根地址。浏览器访问根地址看到 **404** 属正常现象。机器人只在 `/telegram` 路径接收 Telegram 的 POST 请求。
+
+**如果应用名已被占用**，先核对同名 Worker 是否属于本项目。要并行新建另一个实例，在你的 GitHub 副本编辑 `wrangler.toml` 的 `name` 并提交，再让控制台项目名与之相同。后文的 Worker 名和网址也要相应替换。
+
+<a id="db"></a>
+## 2. 确认 D1 绑定，先不用建表
+
+### 2.1 正常情况下只需检查一次
+
+1. 在刚部署好的 **Worker → Bindings（绑定）** 中找 **D1 database**，确认左边的绑定名是大写 **`DB`**。数据库的实际名称可以不同。
+2. 点开绑定对应的数据库，在 **Overview（概览）** 记下 **Database ID**。它是一串带短横线的 UUID，和账号的 Account ID 不同。
+3. 看到正确的绑定即可继续第 3 步。新库的 Tables 页面目前可以是空的。Worker 收到第一条通过鉴权的更新，或首次执行定时任务时，会自动建表。
 
 ```mermaid
 flowchart LR
- A["仓库配置：binding = DB"] --> B[Cloudflare 首次部署]
- B --> C[自动创建 D1 数据库]
- C --> D[Worker → Bindings → DB]
- D --> E[第一条有效更新或定时任务]
- E --> F[(users · updates · delivered)]
+ A["GitHub 配置只有绑定名 DB"] --> B["首次云端部署创建 D1"]
+ B --> C["Bindings 中看到 DB 指向实际数据库"]
+ C --> D["有效更新或定时任务触发初始化"]
+  D --> E[("users · updates · delivered · inbox")]
 ```
 
-部署成功后，打开 **Workers & Pages → qiantaixiaomei → Bindings（绑定）**。看到名为 **DB** 的 D1 绑定，点进去记下实际数据库名和 UUID。新库暂时空白也正常，收到第一条合法更新或运行定时任务后才建表。重复初始化会保留已有数据。
+**建议保留数据库 ID。** 从 GitHub 自动建库时，Cloudflare 不会把 ID 写回 GitHub。首次新装无需手填。以后重建 Worker、改名或迁移前，按下方方法在自己的仓库指定已有的库。提交到生产分支可能触发自动部署，提交后重新核对绑定。
 
-Cloudflare 从 GitHub 部署时不会把新库的 UUID 写回仓库。建议在首次部署后，特别是准备重建 Worker、改名或换账号时，在自己仓库的 [wrangler.toml](./wrangler.toml) 用铅笔编辑，在 `binding = "DB"` 下一行写入 `database_id = "实际数据库UUID"` 并提交。这样后续部署明确指向该库。首次新装可以跳过此步。
+<details>
+<summary><b>自动建库失败、DB 绑定缺失，或想固定数据库？展开查看网页备用步骤</b></summary>
 
-**自动建库失败时的网页备用步骤**：在同一账号搜索 **D1 SQL Database → Create database**，创建一个库，或选择已有的正确数据库。在 Overview 复制 Database ID，按上段填入自己的 GitHub 仓库并提交，等待重新部署。若日志提示权限不足，请在 Worker 的 Builds 设置中检查部署令牌是否有该账号的 D1 编辑权限。完成后再次检查绑定名称为大写 `DB`。
+1. 在 **同一 Cloudflare 账号** 搜索 **D1 SQL Database**。已经创建成功就点进对应库。确认没有合适的库时，再点 **Create database**，名称例如 `qiantaixiaomei-support`，位置用默认值。
+2. 在库的 **Overview → Database ID** 复制 UUID。回到有写权限的 GitHub 仓库，打开 [wrangler.toml](./wrangler.toml)，点铅笔 **Edit this file**。
+3. 在已有的 `[[d1_databases]]` 区块补上 `database_id`。如果已经有这一行，直接替换值。只保留一个 `DB` 绑定。
+
+```toml
+[[d1_databases]]
+binding = "DB"
+database_id = "这里换成实际数据库的完整 UUID"
+```
+
+4. 点 **Commit changes**，提交到生产分支。若首次导入还没有建立自动构建连接，回到 Cloudflare 重新选仓库部署。若已连接，查看新提交对应的生产构建记录。
+5. 若日志报 D1 权限不足，进入 **Worker → Settings → Build / Builds**，检查构建令牌在当前账号是否有 D1 编辑权限，或让账号管理员修正。部署成功后核对 DB 实际指向。无需进入 Console 执行 SQL。
+
+</details>
+
+<a id="tg"></a>
+## 3. 准备原机器人、客服群和两个数字 ID
+
+### 3.1 保留原机器人，给群开启话题
+
+1. 私聊官方 [@BotFather](https://t.me/BotFather)，发 `/mybots`，选择原机器人 → **API Token**。复制当前可用令牌，无需新建机器人或重置令牌。
+2. 建议使用专用客服超级群。进入群设置 → 编辑或管理群组 → 开启 **话题（Topics）**。普通群升级为超级群后，请重新核对群 ID。
+3. 把机器人设为群管理员，启用 **管理话题**，允许发送消息和需要的媒体。让接待人员的个人账号成为群主或管理员，关闭匿名管理身份。当前只支持一个指定的主管理员转交回复。群成员可以看到转入的客户内容。
+4. 用主管理员账号先私聊原机器人发一次 `/start`，确保它能给你发审核卡片。
+
+### 3.2 打开浏览器接入工具
+
+在电脑浏览器打开 [telegram.html 文件页](./telegram.html)，点文件工具栏的 **Download raw file（下载原始文件）**。双击下载的文件，用 Edge 或 Chrome 打开。地址栏应以 `file://` 开头。看到 GitHub 源码时，说明还停留在代码预览页。
+
+![本地接入网页实拍：顶部查看机器人，中间填写两个 ID 并检查群权限，底部填写 Worker 根地址并绑定](./docs/telegram-setup.png)
+
+**此时先用上半部分**。在 `BOT_TOKEN` 粘贴令牌，点 **查看机器人与 Webhook**，核对 @用户名、当前主机和积压数量。保持页面打开。这个文件直接向 `api.telegram.org` 请求，不需要上传到服务器。请在自己的电脑上操作，令牌只填进本地接入网页和 Cloudflare 的 Secret，避免写进 GitHub、群聊或浏览器地址栏。
+
+### 3.3 看看你属于哪一种情况
+
+| 你现在的情况 | 接下来怎么做 |
+|---|---|
+| 已知管理员个人 ID 和超级群 ID | **直接填入并检查群权限**，跳到 3.5。无论是否存在旧 Webhook，现在都无需解绑。 |
+| 缺 ID，当前主机显示「未绑定」，积压很少 | 按 3.4 发两条命令，再读 ID。 |
+| 缺 ID，显示已删除的旧服务主机 | 先确认主机确实属于已停用的旧服务。点 **解除旧绑定**，照提示输入完整旧主机名并再次确认。显示「未绑定」后再按 3.4 操作。 |
+| 缺 ID，原服务仍在接待，或积压接近 100 条 | 优先使用下方备用办法。能查到 ID 就等第 5 步再切换，避免中途停服。 |
+
+> 解除绑定会停止 Telegram 向旧地址推送。删除旧 Cloudflare 应用不会自动解绑。接入页解除和更新时都保留待投递消息，恢复后可能收到旧咨询。Telegram 最多保留更新 24 小时。看到不认识的主机名先核实机器人身份和旧项目记录。
+
+### 3.4 需要读 ID 时这样发消息
+
+仅在当前未绑定 Webhook、原轮询程序也已停用时操作。
+
+1. **主管理员本人**私聊原机器人发送 `/start`。如果解绑前发过，请在解绑后再发一次。
+2. 在已开启话题的客服群中，用个人身份发送 `/id@你的机器人用户名`。例如机器人是 `@mydeskbot`，完整消息就是 `/id@mydeskbot`。不用等它回复。
+3. 回到接入网页点 **读取最近消息 ID**。按下表示例找到自己的私聊和正确的群。多个结果时核对名称和发送者。
+
+| 显示示例（虚构） | 要复制的值 |
+|---|---|
+| private 小明 · 群或私聊 ID 123456789 · 发送者 123456789 | `ADMIN_ID` 填 **123456789**，主管理员自己的正整数 |
+| supergroup 客服群 · 群或私聊 ID -1001234567890 · 发送者 123456789 | `ADMIN_GROUP_ID` 填 **-1001234567890**，保留负号 |
+
+**读不到新命令怎么办？** 工具只查看最早 100 条尚未确认的更新，并筛选 `/start`、`/id` 和带当前机器人用户名的 `/id`。如果前面堆满了旧消息，反复点读取仍会看到同一批。不要为了查 ID 清空访客咨询。旧程序的订阅类型也可能影响 Telegram 收到的更新。
+
+- **已经保存过 ID**：先查自己的旧配置记录，检查是否仍是同一账号和同一个超级群。
+- **只缺群 ID**：在私有超级群复制一条消息链接。比如 `https://t.me/c/1234567890/42/88`，取 `c/` 后第一段数字，加前缀 `-100`，得到 `-1001234567890`。不要套用到公开群的用户名链接。
+- **仍然缺个人 ID**：可以用自己在 BotFather 新建的临时机器人和单独打开的接入网页查号。用同一个管理员账号私聊临时机器人发 `/start`，在临时页面只填临时令牌、读取个人 ID。也可让临时机器人短暂加入同一客服群，发送 `/id@临时机器人用户名` 读取群 ID 后移出。回到**原机器人**的标签页继续，部署和绑定都使用原令牌。不要把原令牌交给第三方查号工具。
+
+**确认回到原机器人页面。** 如果刚才用过临时机器人，请关闭临时标签页，在原页面点“查看机器人与 Webhook”，再次核对用户名。
+
+### 3.5 群权限检查通过再继续
+
+在原机器人接入页填写 `ADMIN_ID` 和 `ADMIN_GROUP_ID`，点 **检查群权限**。核对输出的 `@机器人 → 群名 (群 ID) · 管理员 ID 权限通过`。如果失败，检查机器人是否有管理话题权限、群是否启用话题、个人账号是否为管理员。**这一步只检查 Telegram 一侧，不能验证 Cloudflare 里填写的值。**
 
 <a id="env"></a>
-## 3. 只填三个运行时密钥
+## 4. 在 Worker 的生产设置填写 3 个密钥
 
-打开 **Workers & Pages → qiantaixiaomei → Settings（设置）→ Variables and Secrets（变量和密钥）→ Add**。选择生产环境，类型选 **Secret**，逐个添加并点击 **Deploy** 使更改生效。
+回到 [Cloudflare 控制台](https://dash.cloudflare.com/)，进入 **Workers & Pages → qiantaixiaomei → Settings → Variables and Secrets → Add**。有环境选择器时选 **Production**。
 
-| 变量名 | 值 | 常见错误 |
+```mermaid
+flowchart TD
+ A["已部署的 Worker"] --> B["Settings → Variables and Secrets"]
+ A --> C["Settings → Build → 构建变量"]
+ B --> D["Type 选 Secret，添加三项"]
+ D --> E["Deploy → 确认生产版本生效"]
+ C --> F["这里留空，机器人运行时读不到构建变量"]
+```
+
+每一项的 **Type** 都选 **Secret**，**Variable name** 只填第一列，**Value** 只贴值，去掉空格、引号和换行。用 **Add variable** 连续添加 3 项后点 **Deploy**。如果当前界面要求逐项部署，就添加完一项部署一项。
+
+| Variable name | Value 从哪里来 | 粘贴前检查 |
 |---|---|---|
-| `BOT_TOKEN` | BotFather 给原机器人的完整令牌 | 手动多加了 bot 前缀，或复制了旧令牌 |
-| `ADMIN_ID` | 第 1 步的个人正整数 ID | 填成 @用户名或机器人的 ID |
-| `ADMIN_GROUP_ID` | 第 1 步的超级群 ID | 漏了负号，或填了某个话题的编号 |
+| `BOT_TOKEN` | 3.1 的 BotFather 原令牌 | 冒号前后都要复制，不加 `bot` 前缀 |
+| `ADMIN_ID` | 3.4 的本人私聊 ID | 正整数，不填 @用户名或机器人 ID |
+| `ADMIN_GROUP_ID` | 3.4 的超级群 ID | 保留 `-100` 前缀，不填话题编号 |
 
-值直接粘贴，不加引号。三个值都填在 **Worker 设置**，不要写进 GitHub。数据库在 Bindings 中已配置。然后进入 **Settings → Domains & Routes（域名和路由）**，启用并复制生产地址，例如 `https://qiantaixiaomei.example.workers.dev`。请换成你自己的完整网址。浏览器访问根地址显示 404 属正常现象，消息入口只接受 POST。
+**完成标志**：生产 Worker 的 **Variables and Secrets** 能看到全部 3 个名字，最新部署已生效；**Bindings** 仍能看到 `DB`。Secret 保存后会隐藏实际值。如果怀疑输错，点编辑重新填写并部署。首次安装不用填写 `WEBHOOK_SECRET`，本地页面和 Worker 会根据同一令牌生成相同的请求密钥。
 
 <a id="hook"></a>
-## 4. 在浏览器绑定原机器人的 Webhook
+## 5. 最后切换原机器人的 Webhook
 
-回到第 1 步的本地接入网页。页面关闭过就重新打开，填回同一个令牌和两个 ID。
+Webhook 是 Telegram 投递消息的地址。同一个机器人同一时间只有一个推送目标。新 Worker 部署成功、群权限检查通过、三个密钥全部生效后，再开始本节。
+
+### 5.1 根地址怎样填
+
+回到第 3 步的接入页。若页面已经关闭，重新打开文件，填回原机器人的令牌和两个 ID。
+
+| 位置 | 示例 | 说明 |
+|---|---|---|
+| **Worker 根地址** 输入框 | `https://qiantaixiaomei.example.workers.dev` | 换成第 1 步复制的正式网址，保留 `https://` |
+| 确认弹窗中的完整地址 | `https://qiantaixiaomei.example.workers.dev/telegram` | 网页自动加上 `/telegram`，不要在输入框重复填写 |
+| 不能填入的地址 | 控制台网址、预览网址、自定义域名、附带参数的 URL | 当前接入工具只允许生产 `workers.dev` 根地址。它无法判断这个域名属于谁，请和控制台逐字核对 |
+
+### 5.2 核对旧服务并确认切换
+
+1. 点 **查看机器人与 Webhook**。再次核对 @用户名、当前主机和积压数。
+   - **未绑定**：直接进行下一步。
+   - **目标地址匹配 是**：可以直接更新绑定。旧部署地址相同也可能使用不同的请求密钥。
+   - **已有其他地址**：核对旧服务并安排停用。确认可以停止旧服务后，点 **解除旧绑定**，输入提示中的完整旧主机名，再次确认。工具不会直接覆盖其他地址。
+2. 点 **检查群权限**。确认接入网页与生产 Worker 填写的是同一套配置。点击 **绑定或更新 Webhook**，最后核对确认框中的机器人、群名、管理员 ID 和网址，再确定。
+3. 页面应显示 **目标地址匹配 是**。这表示 Telegram 已保存正确的投递地址。先发一条新消息，再点 **查看机器人与 Webhook**，确认积压在减少。最近错误可能来自切换前，结合新消息能否收到和 Cloudflare 日志判断。
+4. 完成第 6 步后即可关闭浏览器。接入网页只用于配置，日常服务运行在 Cloudflare 上。
 
 ```mermaid
 sequenceDiagram
- participant U as 你的接入网页
+ participant P as 本地接入网页
  participant T as Telegram
  participant W as Cloudflare Worker
- U->>T: 查询原机器人与当前地址
- U->>T: 核对群话题和权限
- U->>T: 确认后绑定生产地址 /telegram
- T->>W: 推送用户私聊和按钮点击
- W->>W: 校验请求密钥并初始化 D1
- W->>T: 发送随机图标题
+ participant G as 客服群
+ P->>T: 核对原机器人和客服群
+ P->>T: 确认后绑定生产地址 /telegram
+ T->>W: 访客私聊和按钮更新
+ W->>W: 核验请求密钥并初始化 D1
+ W->>T: 发送验证题
+ T->>W: 按顺序点击两次
+ W->>G: 创建话题并转交正常咨询
+ G->>W: 主管理员在该话题内回复
+ W->>T: 发回访客私聊
 ```
 
-1. 在 **Worker 根地址** 粘贴完整生产地址，保留 `https://`，末尾无需添加 `/telegram`。工具会自动添加路径。
-2. 点 **查看机器人与 Webhook**，确认用户名和当前主机。如果仍绑定其他服务，核对旧主机并按第 1 步解除旧绑定。目标相同可以直接更新。
-3. 点 **检查群权限**，再点 **绑定或更新 Webhook**。确认框会显示机器人、客服群和完整目标网址。核对域名确实归你管理，再确认。
-4. 显示 **目标地址匹配 是** 后，用普通账号发一条新消息。再次查看机器人与 Webhook，观察积压数和最近错误。目标地址匹配只代表 Telegram 记住了地址，实际收发还要看下一步。
-
-接入网页与 Worker 根据相同 BOT_TOKEN 独立计算请求密钥，无需复制第四项。更换令牌后要先更新 Worker 的 BOT_TOKEN 并部署，再用新令牌点一次绑定。关闭本地页面后，机器人继续在 Cloudflare 运行。需要暂时停止接待时，填入相同根地址，点 **暂停当前地址**。恢复时重新绑定。积压消息会保留，Telegram 最多保存 24 小时。
+**暂停、恢复与换令牌**：要暂时停止推送，请在接入页面填好当前生产根地址，点 **暂停当前地址**。它只暂停匹配的地址，会保留积压更新。恢复时重新绑定。若令牌泄露，请通过 BotFather 更换令牌，更新 Worker 的 `BOT_TOKEN` 并部署，随后在接入网页用新令牌重新绑定。关闭浏览器不能停止推送。
 
 <a id="test"></a>
-## 5. 验收随机验证和双向聊天
+## 6. 用两个账号验收，确认客服能接单
 
-使用普通账号私聊原机器人，例如发“昨天购买的机器还没开通”。下面是聊天示意，实际按钮每次随机排列。
+**账号 A 是主管理员，账号 B 是普通访客。** 主管理员私聊发送 `/start` 或 `/review` 都会进入审核列表。看到「暂无待审申请」表示当前没有待审记录。请用另一个从未在新库验证过的账号测试答题。
+
+| 顺序 | 谁在哪操作 | 通过标志 |
+|---|---|---|
+| 1 | B 私聊机器人，发“我昨天买的机器还没开通” | 出现一道 6 个图标的随机题，客服群暂时没有咨询 |
+| 2 | B 按题目顺序点两个按钮，等第一步提示更新后再点第二个 | 群里创建「访客 · 数字 ID」话题，里面能看到原始咨询 |
+| 3 | A 进入机器人新建的**同一个话题**，以自己的个人账号发“收到，请提供订单号” | B 在机器人私聊收到原文。不要在群的普通区或其他话题回复 |
+| 4 | B 发订单号和一张带说明的截图 | 同一话题收到文字和图片，A 的回复仍能回到 B |
+| 5 | 在 Cloudflare 打开 **D1 → 绑定的实际数据库 → Tables** | 有 `users`、`updates`、`delivered`、`inbox` 四张业务表。数据库内部还可能有系统表 |
+
+**聊天示意**：每题随机排列。下例先点 ☂️，出现第二步提示后点 🍎。请以自己收到的题面为准。
 
 ```text
 请依次点击「雨伞」和「苹果」
@@ -136,18 +239,21 @@ sequenceDiagram
   [ 换一题 ]     [ 申请人工接入 ]
 ```
 
-先点 ☂️，提示第二步后再点 🍎。首次咨询通过检查后应进入群里的专属话题。**主管理员在该话题用个人身份发言，会直接转给访客**。其他成员的发言不会转交。验证和人工审核期间可以直接补发文字、订单号及图片。
+### 再测一次人工审核
 
-| 再试一次 | 预期结果 |
+1. B 通过上述测试后，单独发送测试文字「日赚100 联系 @sales123」，再补一条订单号和一张测试图片。也可以让未验证的新账号点「申请人工接入」后发送咨询。
+2. A **私聊机器人**发送 `/review`。检查申请人的数字 ID 和待审条数，确认摘要里有补发的内容。审核期间的咨询不会直接进入群。
+3. 在已打开的审核卡片下，先让 B 再追加一条文字。A 点击原卡片「放行」，应收到要求重新核对的新卡片。确认内容后再点新卡片「放行」。检查剩余消息依次进入同一话题。
+4. 如需测试「忽略」或「封禁」，使用单独的测试申请。这两个动作会清除暂存内容。群里对应用户信息卡上的「解封」可恢复咨询入口。
+
+| 可选验证场景 | 预期结果 |
 |---|---|
-| 用新账号只发 `/start`，完成两步 | 提示发送咨询，发送前不会创建空话题 |
-| 点换题、重复点上一步或使用旧题 | 只接受本人当前题目的当前步骤。两分钟到期后点击会换题 |
-| 答错三次，中间重新发 `/start` | 换题不清零错误次数。第三次错误冷却 15 分钟，仍可申请人工接入 |
-| 点击申请人工接入，或发送“日赚100 联系 @sales123” | 管理员私聊机器人发 `/review` 查看申请。放行会转交暂存内容，封禁会阻止联系，忽略会清除申请 |
-| 客服回复后再发正常咨询 | 沿用原话题，无需重复答题 |
-| 回到 D1 查看 Tables | 应有 `users`、`updates`、`delivered`、`inbox` 四张表 |
+| 新访客只发 `/start` | 完成验证后提示发送咨询；发送前不会创建空话题 |
+| 题目过期、换题或点旧按钮 | 题目 2 分钟有效，过期点击会换题。只处理本人当前题目的当前步骤 |
+| 答错三次，中间重新发 `/start` | 重开不清零错误次数，第三次答错后冷却 15 分钟，仍可申请人工接入 |
+| 客服成功回复后，访客再次咨询 | 沿用原话题，无需重复答题。触发广告规则仍可能进入审核 |
 
-随机按钮主要拦截固定答案脚本，能读取题面和按钮的自动化程序仍可能通过。机器人还会检查广告话术、链接、媒体说明、短时间跨账号重复文案和发送速度。
+随机图标题主要拦截固定答案脚本，能读题和选择图标的程序仍可能通过。机器人还检查推广话术、链接、媒体说明、短时间跨账号重复文案和发送速度。
 
 ### 审核期间怎样补发和放行
 
@@ -171,20 +277,61 @@ flowchart TD
 - **保留时间**按最后一次补充计算。超过 7 天未更新的暂存内容会由每日定时任务清理。升级时继续使用原 D1，Worker 自动将上一版仍存在的首条咨询迁入 `inbox`。升级前未保存的补发内容需要访客重新发送。请重新发送 `/review` 获取新版卡片。
 
 <a id="faq"></a>
-## 6. 常见问题
+## 7. 常见问题：按最后成功的一步排查
 
-| 现象 | 排查顺序 |
+遇到故障，先记录你刚才发测试消息的时间。接入网页点 **查看机器人与 Webhook**，查看当前主机、积压和最近错误。Cloudflare 打开 **Worker → Observability → Logs** 或 **Live logs** 查看同一时段的生产请求。如果日志未启用，先启用、部署，再发一条新消息。截图发给别人前遮住令牌、个人 ID、群名和客户咨询。
+
+### 7.1 GitHub、部署和数据库
+
+| 现象 | 怎样处理 |
 |---|---|
-| GitHub 看不到仓库 | 检查 GitHub App 的仓库授权、账号和生产分支。接入 Worker 项目时选择仓库根目录。 |
-| 接入网页只有代码 | 点击 GitHub 文件右上角下载原始文件，确认扩展名为 .html，在本机浏览器打开。 |
-| 收不到消息，最近错误 403 | 核对两边令牌一致、生产密钥已部署，下载最新版接入网页重新绑定。 |
-| 最近错误 404 或 503 | 404 检查生产主机和路径。503 先查 Worker → Observability → Logs、DB 绑定、三项运行时密钥与机器人权限。 |
-| 按钮没反应 | 用最新接入网页重新绑定以订阅 callback_query，再发 /start。旧按钮、已处理或封禁账号不会重复放行。 |
-| 验证后群里没有消息 | 先确认发过咨询，再检查管理员私聊 /review、群话题开关和机器人管理话题权限。 |
-| 管理员回复没转交 | 核对 ADMIN_ID，在机器人创建的对应话题用个人身份发送。确认访客没有屏蔽机器人。 |
-| 已有用户突然要重验 | 检查 Bindings 中 DB 是否仍指向原数据库 UUID。更换数据库会失去旧话题映射，先核对再继续接待。 |
+| Cloudflare 找不到仓库 | 在 GitHub → Settings → Applications → Installed GitHub Apps 检查 Cloudflare 的仓库范围、仓库归属和组织审批。导入 Fork 时选自己的副本。 |
+| 让填输出目录，或报找不到入口 | 确认创建的是 Worker。根目录直接包含 `wrangler.toml`、`worker.js`、`package.json`。静态站点 Pages 的表单不适用。 |
+| 构建提示 Worker 名称不匹配 | 比较生产分支配置中的 `name` 和控制台项目名，尤其注意导入时自动加上的数字后缀。两处统一后再部署。 |
+| 构建日志提示 D1 权限不足、找不到库或无法自动创建 | 看 [第 2 步备用流程](#db)，核对账号、D1 权限和 UUID。没有实际绑定前，单独添加一个名为 DB 的文本变量无法连接数据库。 |
+| D1 中看不到表 | 首次绑定成功前可能为空。绑定后向机器人发新消息，核对生产 Bindings 指向的实际库，再刷新 Tables。错误地址、密钥不对的请求不会触发建表。 |
+| 已有用户突然要重新答题 | 核对部署前后的 D1 UUID。若指错库，先暂停推送，将生产配置指回原库并核对话题映射，再恢复接待。 |
+
+### 7.2 接入网页、查 ID 和群权限
+
+| 现象 | 怎样处理 |
+|---|---|
+| 下载后只看到源代码 | 确认文件扩展名为 `.html`，没有多出 `.txt`。从文件管理器选择用浏览器打开，检查地址栏是 `file://`。 |
+| 查看身份报 401 或提示令牌有误 | 回到 BotFather 复制当前令牌，核对冒号和 @用户名。令牌更换后需同步 Worker 和绑定。 |
+| 读取 ID 报 409、提示已绑定，或一直看到旧消息 | 同一机器人使用 Webhook 时无法同时读取积压。先查当前主机和旧轮询进程，积压多时走 [3.4 备用办法](#tg)。 |
+| 只有私聊记录、没有群记录 | 开启群话题后再查 ID。确认机器人已进正确群，使用个人账号发送完整 `/id@机器人用户名`，不要匿名或以频道身份发送。 |
+| 「检查群权限」失败 | 分清两个数字 ID。群 ID 保留 `-100`，个人 ID 是正整数。确认机器人是管理员且可管理话题，本人是群主或管理员。 |
+| 网页提示网络、网址或权限错误 | 先只填令牌、不填根地址，点查看身份。仍失败时检查电脑能否连接 Telegram API，换用新版桌面浏览器打开本地文件。仅填地址后失败，重新复制生产根地址。 |
+| 当前主机是旧域名，绑定按钮不允许覆盖 | 先确认旧服务已经停用。点 **解除旧绑定**，只输入旧主机名，如 `old.example.workers.dev`，去掉协议和路径。新地址始终填在下方 Worker 根地址框。 |
+
+### 7.3 已经绑定，访客仍收不到回复
+
+以下状态码指 **Telegram 推送到 Worker 的请求**。如果接入网页明确写着 `getMe`、`getChatMember` 等方法名，先排查上一张表。
+
+| 现象 | 怎样处理 |
+|---|---|
+| 浏览器打开根网址显示 404 | 属正常现象。请用普通账号发新私聊触发真实 POST，再看日志。 |
+| Telegram 报 403 | 先核对生产运行时的 `BOT_TOKEN` 是否缺失、与本地工具不一致或尚未部署。重新下载接入网页，用相同令牌重新绑定。若日志里没有对应请求，检查是否有 Cloudflare Access 登录页或访问策略拦截 Telegram。 |
+| Telegram 报 404 或重定向错误 | 确认目标为正确的生产 `workers.dev` 域名，完整推送路径恰好是 `/telegram`。检查 Domains & Routes 是否启用。 |
+| Telegram 报 503 | 先看 Worker 日志，检查 D1 的 DB 绑定和生产密钥。若新消息能答题但创建话题失败，再查管理话题权限和 `ADMIN_GROUP_ID`。 |
+| 地址匹配，机器人仍不回应 | 看积压是否持续上升，检查生产部署、Cloudflare 访问限制和 Worker 日志。核对 BotFather 中是否为正确机器人，访客是否被封禁、限速或处于待审状态。 |
+| 管理员只看到审核列表 | 这是管理员入口。换普通访客账号发咨询测试，不要拿管理员自己的 `/start` 验收。 |
+| 图标点击没反应 | 用最新版网页重新绑定，确保订阅了 `callback_query`。用未验证的访客发 `/start` 获取当前题，旧消息上的按钮不会再次放行。 |
+| 答完题没有客服话题 | 确认已经发过实际咨询。主管理员私聊 `/review` 检查是否转人工，再核对群话题开关、机器人话题管理权限及发送权限。 |
+| 管理员能看到咨询，访客收不到回复 | 核对生产 `ADMIN_ID`。用管理员个人账号在该访客的独立话题里发送新文字，关闭匿名身份。确认访客未屏蔽机器人。 |
+| 图片、文件转交失败 | 先保留访客端原消息。确认群允许该媒体类型，原消息可以复制，修正后在 `/review` 放行剩余内容。 |
+
+<a id="upgrade"></a>
+## 8. 已有部署怎样更新
+
+**全新安装并通过验收后，到这里就完成了。** 以后同一分支提交代码时，检查 Cloudflare 的生产部署记录和数据库 UUID。使用个人 Fork 的用户需要先在自己的 GitHub 副本点 **Sync fork**，合并前确认保留自己的数据库设置。
+
+- **已在使用随机按钮版**：保留原 D1。接入网页和 Worker 的请求密钥算法、令牌和 Webhook 地址都没变时，无需重复绑定。升级后管理员重新私聊发 `/review`，旧审核卡片可能已失效。
+- **从早期网页验证版升级**：先在 Worker → Bindings 记下旧 DB 对应的 Database ID。在自己的 GitHub 副本中保留原 `[[d1_databases]]` 下的 `database_id`，以便继续使用同一数据库。旧表和已验证用户可以沿用。更新生产版本后，使用新版接入网页重新绑定一次，哪怕地址相同也要更新请求密钥。旧验证按钮请通过 `/start` 换新。确认新消息正常后，可以删除旧的 SITE_KEY、TURNSTILE_SECRET 和 WEBHOOK_SECRET。
+- **原客服项目已删除，只保留原 TG 机器人**：按第 1 步全新安装。原用户名和访客端历史聊天仍可见，新 D1 没有旧验证状态或话题映射。请从新的咨询话题开始回复。
 
 ### 官方说明
 
-- [Cloudflare 自动创建 D1 等资源](https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning) · [GitHub 云端构建选项](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) · [Worker 运行时密钥](https://developers.cloudflare.com/workers/configuration/secrets/)
-- [Telegram Webhook 和积压更新](https://core.telegram.org/bots/api#getting-updates) · [聊天内按钮](https://core.telegram.org/bots/api#inlinekeyboardbutton)
+- [Cloudflare 从 GitHub 创建 Worker](https://developers.cloudflare.com/workers/ci-cd/builds/) · [构建参数和运行时变量](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/) · [添加运行时 Secret](https://developers.cloudflare.com/workers/configuration/secrets/)
+- [D1 等资源自动创建](https://developers.cloudflare.com/workers/wrangler/configuration/#automatic-provisioning) · [D1 控制台入门](https://developers.cloudflare.com/d1/get-started/)
+- [Telegram 更新队列与 Webhook](https://core.telegram.org/bots/api#getting-updates) · [创建客服话题的权限](https://core.telegram.org/bots/api#createforumtopic) · [聊天内按钮](https://core.telegram.org/bots/api#inlinekeyboardbutton)
